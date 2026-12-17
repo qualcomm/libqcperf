@@ -31,8 +31,10 @@
  * @file qcom_linux_gpu.c
  * @brief Qualcomm Linux GPU backend implementation for libqcperf
  *
- * Samples Adreno GPU utilization and clock from the kgsl sysfs nodes on a
- * background thread and streams them through the data callback.
+ * Samples Adreno GPU utilization and clock on a background thread and streams
+ * them through the data callback. The kgsl driver is read from its sysfs
+ * nodes; the upstream msm driver from its devfreq device (clock) and the DRM
+ * client usage statistics in /proc/<pid>/fdinfo (utilization).
  */
 
 #include <stdarg.h>
@@ -55,6 +57,10 @@ static QcPerfDataCallback g_data_callback       = NULL;
 
 static struct QcPerfBackendInfo g_backend_info = {0};
 static struct QcPerfMetricInfo g_metrics_data[LINUX_GPU_CAPABILITY_0_METRIC_COUNT];
+
+static enum QcomLinuxGpuDriver g_driver = QCOM_LINUX_GPU_DRIVER_NONE;
+static char g_msm_devfreq_dir[QCOM_LINUX_GPU_PATH_LEN];
+static struct QcomLinuxGpuMsmState g_msm_state;
 
 static volatile bool g_is_thread_running = false;
 static struct QThreadInfo g_thread_info  = {0};
@@ -145,9 +151,23 @@ static enum QcPerfReturnCode qcom_linux_gpu_init(void) {
 
     SEND_MESSAGE(QC_PERF_MESSAGE_LEVEL_INFO, "Initializing qcom-linux-gpu backend");
 
-    /* Fail at connect time, not mid-profile, when the board has no kgsl GPU. */
-    if (QC_PERF_RETURN_CODE_SUCCESS != qcom_linux_gpu_util_read_utilization(QCOM_LINUX_GPU_SYSFS_ROOT, &probe)) {
-        SEND_MESSAGE(QC_PERF_MESSAGE_LEVEL_ERROR, "Cannot read %s/%s", QCOM_LINUX_GPU_SYSFS_ROOT, QCOM_LINUX_GPU_BUSY_NODE);
+    /* Fail at connect time, not mid-profile, when the board has no supported GPU driver. */
+    g_driver = QCOM_LINUX_GPU_DRIVER_NONE;
+    if (QC_PERF_RETURN_CODE_SUCCESS == qcom_linux_gpu_util_read_utilization(QCOM_LINUX_GPU_SYSFS_ROOT, &probe)) {
+        g_driver = QCOM_LINUX_GPU_DRIVER_KGSL;
+        SEND_MESSAGE(QC_PERF_MESSAGE_LEVEL_INFO, "Using the kgsl driver (%s)", QCOM_LINUX_GPU_SYSFS_ROOT);
+    } else if (QC_PERF_RETURN_CODE_SUCCESS == qcom_linux_gpu_util_msm_find_devfreq(g_msm_devfreq_dir, sizeof(g_msm_devfreq_dir)) &&
+               QC_PERF_RETURN_CODE_SUCCESS == qcom_linux_gpu_util_msm_read_clock_mhz(g_msm_devfreq_dir, &probe)) {
+        g_driver = QCOM_LINUX_GPU_DRIVER_MSM;
+        SEND_MESSAGE(QC_PERF_MESSAGE_LEVEL_INFO, "Using the msm driver (clock from %s, utilization from DRM fdinfo)", g_msm_devfreq_dir);
+        if (0 != geteuid()) {
+            SEND_MESSAGE(QC_PERF_MESSAGE_LEVEL_WARNING, "Not running as root: GPU utilization counts only processes this user can inspect");
+        }
+    }
+
+    if (QCOM_LINUX_GPU_DRIVER_NONE == g_driver) {
+        SEND_MESSAGE(QC_PERF_MESSAGE_LEVEL_ERROR, "No supported GPU driver: cannot read %s/%s, and no devfreq device of the %s driver", QCOM_LINUX_GPU_SYSFS_ROOT, QCOM_LINUX_GPU_BUSY_NODE,
+                     QCOM_LINUX_GPU_MSM_PLATFORM_DRIVER);
         ret = QC_PERF_RETURN_CODE_FAILED;
     } else {
         g_backend_info.capabilities_list = (struct QcPerfCapabilityInfo*)calloc(LINUX_GPU_CAPABILITIES_LEN, sizeof(struct QcPerfCapabilityInfo));
@@ -238,9 +258,15 @@ static void* collect_gpu_data(void* param) {
 
             get_time_ns(&now);
 
-            /* A missing node only drops its own metric; the others are still reported. */
-            valid[LINUX_GPU_METRIC_UTILIZATION] = (QC_PERF_RETURN_CODE_SUCCESS == qcom_linux_gpu_util_read_utilization(QCOM_LINUX_GPU_SYSFS_ROOT, &values[LINUX_GPU_METRIC_UTILIZATION]));
-            valid[LINUX_GPU_METRIC_CLOCK]       = (QC_PERF_RETURN_CODE_SUCCESS == qcom_linux_gpu_util_read_clock_mhz(QCOM_LINUX_GPU_SYSFS_ROOT, &values[LINUX_GPU_METRIC_CLOCK]));
+            /* A missing node only drops its own metric; the others are still reported. On msm the
+             * first utilization read only sets the baseline, so its first sample has no utilization. */
+            if (QCOM_LINUX_GPU_DRIVER_MSM == g_driver) {
+                valid[LINUX_GPU_METRIC_UTILIZATION] = (QC_PERF_RETURN_CODE_SUCCESS == qcom_linux_gpu_util_msm_read_utilization(&g_msm_state, now, &values[LINUX_GPU_METRIC_UTILIZATION]));
+                valid[LINUX_GPU_METRIC_CLOCK]       = (QC_PERF_RETURN_CODE_SUCCESS == qcom_linux_gpu_util_msm_read_clock_mhz(g_msm_devfreq_dir, &values[LINUX_GPU_METRIC_CLOCK]));
+            } else {
+                valid[LINUX_GPU_METRIC_UTILIZATION] = (QC_PERF_RETURN_CODE_SUCCESS == qcom_linux_gpu_util_read_utilization(QCOM_LINUX_GPU_SYSFS_ROOT, &values[LINUX_GPU_METRIC_UTILIZATION]));
+                valid[LINUX_GPU_METRIC_CLOCK]       = (QC_PERF_RETURN_CODE_SUCCESS == qcom_linux_gpu_util_read_clock_mhz(QCOM_LINUX_GPU_SYSFS_ROOT, &values[LINUX_GPU_METRIC_CLOCK]));
+            }
 
             for (uint32_t m = 0; m < LINUX_GPU_CAPABILITY_0_METRIC_COUNT; m++) {
                 any_valid = any_valid || valid[m];
@@ -304,6 +330,9 @@ static enum QcPerfReturnCode qcom_linux_gpu_start(struct QcPerfRequest* request)
         snprintf((char*)thread_attrs.thread_name, THREAD_NAME_SIZE, "qcperf_gpu_thread");
         thread_attrs.thread_name_len = (uint8_t)strlen((char*)thread_attrs.thread_name);
 
+        /* Each profiling run starts a fresh utilization baseline. */
+        memset(&g_msm_state, 0, sizeof(g_msm_state));
+
         /* Set before the thread exists so a stop() right after start() still joins it. */
         g_is_thread_running = true;
         if (RET_QTHREAD_CREATE_SUCCESS != thread_create(&thread_attrs, &g_thread_info)) {
@@ -346,6 +375,7 @@ static enum QcPerfReturnCode qcom_linux_gpu_deinit(void) {
     g_backend_info.capabilities_list        = NULL;
     g_backend_info.capabilities_list_length = 0;
     g_data_callback                         = NULL;
+    g_driver                                = QCOM_LINUX_GPU_DRIVER_NONE;
 
     return QC_PERF_RETURN_CODE_SUCCESS;
 }

@@ -1,7 +1,8 @@
 # ============================================================================
 # QcPerf Qualcomm Linux GPU Backend
 # ============================================================================
-# Reports Adreno GPU utilization and clock from the kgsl sysfs nodes.
+# Reports Adreno GPU utilization and clock from the kgsl sysfs nodes, or on the
+# upstream msm driver from its devfreq device and the DRM fdinfo usage stats.
 
 message("Added qcom-linux-gpu backend")
 
